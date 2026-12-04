@@ -602,7 +602,6 @@ No Git Bash, use barra normal no caminho — a contrabarra é interpretada como 
 
 ## 11. Próximos passos
 
-- funções básicas de SQL (agregação)
 - `ORDER BY`
 - `GROUP BY`
 - operadores algébricos
