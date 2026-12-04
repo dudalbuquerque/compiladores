@@ -2,7 +2,7 @@
 
 Implementação de uma linguagem de consulta baseada em um subconjunto de SQL, desenvolvida para a disciplina de **Compiladores**. A gramática é escrita em ANTLR4 e o analisador é gerado em **Rust**.
 
-Este documento descreve o estado atual do projeto: da definição da gramática até a execução, incluindo **JOIN**, **CTEs** (`WITH`) e **nomes qualificados** (`tabela.coluna`).
+Este documento descreve o estado atual do projeto: da definição da gramática até a execução, incluindo **JOIN**, **CTEs** (`WITH`), **nomes qualificados** (`tabela.coluna`), **funções de agregação** (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) e **apelidos de coluna** (`AS`).
 
 ---
 
@@ -19,7 +19,9 @@ Este documento descreve o estado atual do projeto: da definição da gramática 
 | `INNER JOIN` / `LEFT JOIN` / `RIGHT JOIN` / `FULL JOIN` | concluído (`OUTER` opcional) |
 | CTEs (`WITH ... AS (...)`) | concluído, com modo `.trace` para visualizar as tabelas temporárias |
 | Nomes qualificados (`tabela.coluna`) | concluído, com detecção de nome ambíguo |
-| Suíte de testes | 224 testes |
+| Funções de agregação (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) | concluído (sem `GROUP BY`: a consulta inteira vira uma linha) |
+| Apelidos de coluna (`coluna AS nome`, `COUNT(*) AS total`) | concluído |
+| Suíte de testes | 312 testes |
 
 ---
 
@@ -55,6 +57,11 @@ A motivação é que o leitor (e o analisador) conhece a origem dos dados antes 
 | CTE | `WITH adultos AS (FROM users SELECT name WHERE age >= 18) FROM adultos SELECT name;` |
 | CTE com lista de colunas | `WITH adultos (nome, anos) AS (FROM users SELECT name, age) ...` |
 | Várias CTEs | `WITH a AS (...), b AS (FROM a ...) FROM b ...` |
+| Contagem de linhas | `FROM users SELECT COUNT(*);` |
+| Agregações sobre coluna | `FROM users SELECT SUM(age), AVG(credit), MIN(age), MAX(age), COUNT(credit);` |
+| Agregação com filtro | `FROM users SELECT COUNT(*) WHERE active = TRUE;` |
+| Agregação com nome qualificado | `FROM usuarios JOIN pedidos ON ... SELECT SUM(pedidos.valor);` |
+| Apelido de coluna | `FROM users SELECT name AS nome, age AS idade;` ou `FROM users SELECT COUNT(*) AS total;` (o apelido vira o nome da coluna do resultado) |
 | Literais | inteiro, decimal, negativo, string, booleano |
 | Múltiplas instruções | separadas por `;` no mesmo arquivo |
 | Comentários | `-- até o fim da linha` |
@@ -62,7 +69,9 @@ A motivação é que o leitor (e o analisador) conhece a origem dos dados antes 
 
 ### O que não é aceito
 
-`ORDER BY`, `GROUP BY`, `LIMIT`, `DISTINCT`, funções de agregação, subconsultas, expressões aritméticas, `IS NULL`, `UNION`, CTEs recursivas (`WITH RECURSIVE`) e apelidos de tabela (`FROM users AS u`). A condição do `ON` é uma única comparação (sem `AND`). Identificadores devem começar com letra minúscula (`[a-z] [a-z0-9_]*`).
+`ORDER BY`, `GROUP BY`, `HAVING`, `LIMIT`, `DISTINCT` (nem dentro de agregação: `COUNT(DISTINCT x)`), subconsultas, expressões aritméticas, `IS NULL`, `UNION`, CTEs recursivas (`WITH RECURSIVE`) e apelidos de tabela (`FROM users AS u`). A condição do `ON` é uma única comparação (sem `AND`). Identificadores devem começar com letra minúscula (`[a-z] [a-z0-9_]*`).
+
+Sobre agregações, especificamente: elas só aparecem no `SELECT` (não no `WHERE`), não podem ser aninhadas (`SUM(MAX(x))`), recebem exatamente um argumento, só `COUNT` aceita `*`, e — como não há `GROUP BY` — **não podem ser misturadas com colunas comuns** no mesmo `SELECT` (`SELECT name, COUNT(*)` é recusado pelo type checker).
 
 ---
 
@@ -112,17 +121,17 @@ Esta é a divisão mais importante do projeto: **o parser não foi escrito por n
 
 | Componente | Linhas | Origem |
 |---|---|---|
-| `grammar/miniSQL.g4` | 137 | escrito à mão |
-| `generated/mini_sql_lexer.rs` | 158 | gerado pelo ANTLR |
-| `generated/mini_sql_parser.rs` | 3072 | gerado pelo ANTLR |
-| `src/ast.rs` | 143 | escrito à mão |
-| `src/ast_builder.rs` | 329 | escrito à mão |
-| `src/type_checker.rs` | 320 | escrito à mão |
-| `src/interpreter.rs` | 403 | escrito à mão |
+| `grammar/miniSQL.g4` | 152 | escrito à mão |
+| `generated/mini_sql_lexer.rs` | — | gerado pelo ANTLR |
+| `generated/mini_sql_parser.rs` | — | gerado pelo ANTLR |
+| `src/ast.rs` | 214 | escrito à mão |
+| `src/ast_builder.rs` | 379 | escrito à mão |
+| `src/type_checker.rs` | 381 | escrito à mão |
+| `src/interpreter.rs` | 538 | escrito à mão |
 | `src/table.rs` | 219 | escrito à mão |
 | `src/csv_loader.rs` | 111 | escrito à mão |
 | `src/pipeline.rs` | 45 | escrito à mão |
-| `tests/` | 2086 | escrito à mão |
+| `tests/` | 3140 | escrito à mão |
 
 Consequência prática para a suíte de testes: quando um teste das fases 1–2 falha, o defeito está quase sempre na **gramática** ou na **expectativa do teste** — o ANTLR é infraestrutura de terceiros, com a própria suíte de validação.
 
@@ -171,8 +180,8 @@ mini_sql/
 | `ast.rs` | Define as estruturas da AST. |
 | `ast_builder.rs` | Roda o parser, rejeita entradas com erro de sintaxe e constrói a AST. |
 | `ast_printer.rs` | Exibe a AST para facilitar a visualização e depuração. |
-| `type_checker.rs` | Análise semântica: tabelas, colunas, tipos, CTEs e nomes ambíguos. |
-| `interpreter.rs` | Executa `LOAD`, `DESCRIBE` e consultas (JOIN, CTEs, WHERE, projeção). |
+| `type_checker.rs` | Análise semântica: tabelas, colunas, tipos, CTEs, nomes ambíguos, agregações e apelidos. |
+| `interpreter.rs` | Executa `LOAD`, `DESCRIBE` e consultas (JOIN, CTEs, WHERE, projeção, agregações). |
 | `pipeline.rs` | Encadeia parser → type checker → interpretador e prefixa os erros com a fase. |
 | `table.rs` | Banco de dados, tabelas, colunas e tipos; regras compartilhadas pelas duas fases (`resolve`, `rename_columns`). |
 | `csv_loader.rs` | Lê os CSVs e infere o tipo de cada coluna. |
@@ -197,7 +206,11 @@ cteClause   : WITH cte (COMMA cte)* ;
 cte         : ID (LPAREN ID (COMMA ID)* RPAREN)? AS LPAREN queryBody RPAREN ;
 queryBody   : FROM ID (join)* SELECT selectList (WHERE condition)? ;
 join        : (INNER | LEFT OUTER? | RIGHT OUTER? | FULL OUTER?)? JOIN ID ON expr ;
-selectList  : columnRef (COMMA columnRef)* | STAR ;
+selectList  : selectItem (COMMA selectItem)* | STAR ;
+selectItem  : columnRef (AS ID)?                                       # columnSelectItem
+            | aggregateFunc LPAREN (columnRef | STAR) RPAREN (AS ID)?  # aggregateSelectItem
+            ;
+aggregateFunc : MIN_FUNC | MAX_FUNC | AVG_FUNC | SUM_FUNC | COUNT_FUNC ;
 columnRef   : ID (DOT ID)? ;
 condition   : NOT inner=condition                  # not
             | left=condition AND right=condition   # and
@@ -228,6 +241,19 @@ value       : columnRef | INT | FLOAT | STRING | BOOLEAN ;
 **`WITH RECURSIVE` foi retirado.** Uma CTE recursiva precisa de `UNION` (parte âncora `UNION ALL` parte recursiva), que a linguagem não tem. Aceitar a palavra sem efeito seria pior do que recusá-la.
 
 **`columnRef : ID (DOT ID)?`.** Quando duas tabelas de uma consulta têm uma coluna com o mesmo nome (`usuarios.id` e `pedidos.id`), o prefixo é a única forma de dizer qual delas se quer. O token `DOT` não conflita com `FLOAT`: em `150.50`, o lexer escolhe o casamento mais longo, que é o `FLOAT`.
+
+**Agregações: cada regra na fase que tem a informação para verificá-la.** A gramática aceita `aggregateFunc ( columnRef | STAR )` para qualquer função, e aceita misturar colunas e agregações no mesmo `SELECT`. As restrições ficam distribuídas assim:
+
+| Restrição | Onde é verificada | Por quê |
+|---|---|---|
+| um único argumento, sem aninhamento, só no `SELECT` | gramática | é forma: não depende de nada além do texto |
+| só `COUNT` aceita `*` (`SUM(*)` é erro) | `ast_builder` | daria para expressar na gramática separando `COUNT` das outras funções; aqui a recusa acontece ao montar a AST (`AggArg::Star` só com `AggregateFunc::Count`), e o erro sai como `Erro de sintaxe: SUM(*) não é permitido; só COUNT aceita *` |
+| `SUM`/`AVG`/`MIN`/`MAX` só em coluna numérica | type checker | depende do tipo da coluna, que só existe depois do `LOAD` |
+| não misturar coluna comum e agregação | type checker | é uma regra de significado (sem `GROUP BY`, não há como dizer de qual linha viria `name`), não de forma |
+
+Os testes registram essa divisão: `test_sum_de_star_passa_no_parser` e `test_mistura_de_coluna_e_agregacao_passa_no_parser` verificam que o *parser* aceita essas entradas, e os testes do builder e do type checker verificam que elas são recusadas depois.
+
+**`AS` em coluna, não em tabela.** O token `AS` já existia para as CTEs; agora também aparece em `selectItem`. Apelidos de tabela (`FROM users AS u`) continuam fora da linguagem.
 
 **`ERROR_CHARACTER : . ;` — tratamento de caractere inválido.** Esta é a última regra do lexer e casa qualquer caractere isolado. Sem ela, um caractere que não pertence a nenhum token — por exemplo o `_` inicial em `FROM _users` — é **descartado silenciosamente** pelo lexer: o parser recebe `FROM users SELECT name;`, uma consulta válida, e a entrada errada produz a **tabela errada sem qualquer erro**. Com a regra, o caractere vira um token que nenhuma regra de parser aceita, e o erro passa a ser reportado com linha e coluna:
 
@@ -278,7 +304,13 @@ pub struct QueryBody {
 pub struct Join      { pub join_type: JoinType, pub table: String, pub condition: Expr }
 pub enum   JoinType  { Inner, Left, Right, Full }
 
-pub enum SelectList { Columns(Vec<String>), All }
+pub enum SelectList    { All, Items(Vec<SelectItem>) }
+pub enum SelectItem {
+    Column    { name: String, alias: Option<String> },                       // "coluna" ou "tabela.coluna"
+    Aggregate { func: AggregateFunc, arg: AggArg, alias: Option<String> },
+}
+pub enum AggregateFunc { Min, Max, Avg, Sum, Count }
+pub enum AggArg        { Star, Column(String) }                              // Star só com Count
 
 pub enum Condition {
     Not(Box<Condition>),
@@ -300,6 +332,7 @@ Observações:
 
 - **`Cte.columns` é `Option`**, não uma lista que pode ser vazia, para distinguir "sem lista de colunas" de uma lista. A gramática já impede `()` vazio.
 - **`Value::Id` guarda o nome como foi escrito**, inclusive com prefixo (`"pedidos.id"`). Quem decide a qual coluna ele se refere é a análise semântica (seção 7.2).
+- **`SelectItem::output_name()`** dá o nome da coluna no resultado: o apelido, se houver; senão o nome da coluna (`idade`) ou o texto da agregação (`COUNT(*)`, `AVG(temp)`). O type checker e o interpretador usam a mesma função, por isso produzem os mesmos nomes.
 
 A construção é feita em [`ast_builder.rs`](mini_sql/src/ast_builder.rs), que usa o **visitor** gerado pelo ANTLR para a regra `condition` — cada alternativa rotulada vira um método (`visit_and_label`, `visit_or_label`, …) — e descida recursiva direta sobre os contextos tipados para as demais regras.
 
@@ -320,7 +353,10 @@ Program {
             body: QueryBody {
                 table: "users",
                 joins: [],
-                select: Columns(["name", "credit"]),
+                select: Items([
+                    Column { name: "name", alias: None },
+                    Column { name: "credit", alias: None },
+                ]),
                 condition: Some(
                     And(
                         And(
@@ -356,7 +392,10 @@ Roda sobre a AST, **antes** da execução, olhando apenas o **esquema** das tabe
 - lista do `IN` com tipos misturados (`age IN (1, 'a')`);
 - `LOAD` de arquivo que não é `.csv` ou cujo nome não vira um identificador (`alunos-2024.csv`);
 - nome de coluna **ambíguo** (seção 7.2);
-- CTE com nome repetido, com lista de colunas de tamanho errado ou com colunas repetidas (seção 7.3).
+- CTE com nome repetido, com lista de colunas de tamanho errado ou com colunas repetidas (seção 7.3) — inclusive dois apelidos iguais (`COUNT(*) AS x, SUM(age) AS x`);
+- `SUM`, `AVG`, `MIN` ou `MAX` sobre coluna não numérica (`SUM(name)`, `AVG(active)`);
+- agregação sobre coluna inexistente ou ambígua (`COUNT(id)` em `usuarios JOIN pedidos`); `COUNT(*)` nunca é ambíguo;
+- colunas comuns misturadas com agregações no mesmo `SELECT` (seção 7.5).
 
 Os tipos das colunas são inferidos pelo `csv_loader` no `LOAD`: uma coluna é `Int` se todos os valores não vazios forem inteiros; senão `Float` se forem números; senão `Boolean` se forem `true`/`false`; senão `String`.
 
@@ -400,25 +439,42 @@ A lista de colunas `nome (c1, c2) AS (...)` renomeia **posição a posição**, 
 
 ### 7.4 O interpretador
 
-- **Consulta = seleção + projeção.** Os JOINs são aplicados em sequência (o resultado de um vira a tabela da esquerda do próximo); depois, o `WHERE` filtra as linhas e o `SELECT` escolhe as colunas.
+- **Consulta = seleção + projeção.** Os JOINs são aplicados em sequência (o resultado de um vira a tabela da esquerda do próximo); depois, o `WHERE` filtra as linhas e o `SELECT` escolhe as colunas — ou, se só houver agregações, reduz as linhas filtradas a uma única linha (seção 7.5).
 - **JOIN por laços aninhados** (*nested loop join*): cada linha da esquerda é comparada com cada linha da direita, O(n × m). No `LEFT JOIN`, uma linha da esquerda sem correspondência entra com as colunas da direita vazias. No `RIGHT JOIN`, cada linha da direita que não casou com nenhuma da esquerda entra no fim, com as colunas da esquerda vazias. O `FULL JOIN` faz as duas coisas. A ordem das colunas é sempre esquerda e depois direita, em qualquer tipo de JOIN, por isso o type checker não precisa distinguir os tipos.
 - **NULL e lógica de três valores.** Uma célula vazia (no CSV ou vinda de um `LEFT JOIN`) vira NULL. Uma comparação com NULL não é verdadeira nem falsa: é *desconhecida* (`Option<bool>` = `None`). `NULL AND falso = falso`; `NULL OR verdadeiro = verdadeiro`; `NOT desconhecido = desconhecido`. Uma linha só entra no resultado se a condição der `Some(true)` — por isso a linha com `credit` vazio não aparece nem em `credit >= 150` nem em `credit < 150`, como no SQL.
 - **Modo `.trace`.** No terminal, `.trace` liga ou desliga a exibição das tabelas temporárias: cada CTE aparece quando é criada (com o conteúdo) e quando é descartada. Consultas sem `WITH` não criam tabelas temporárias e não mostram nada a mais.
+
+### 7.5 Agregações e apelidos
+
+Sem `GROUP BY`, uma consulta com agregações tem **um único grupo**: todas as linhas que passaram pelo `WHERE`. O resultado é sempre uma tabela de uma linha.
+
+| Função | Argumento | Tipo do resultado | Conjunto vazio |
+|---|---|---|---|
+| `COUNT(*)` | — | `Int` | `0` |
+| `COUNT(col)` | coluna de qualquer tipo | `Int` | `0` |
+| `SUM(col)` | coluna `Int` ou `Float` | o tipo da coluna | NULL |
+| `MIN(col)` / `MAX(col)` | coluna `Int` ou `Float` | o tipo da coluna | NULL |
+| `AVG(col)` | coluna `Int` ou `Float` | `Float` | NULL |
+
+- **NULL é ignorado**, como no SQL: `COUNT(credit)` conta só as células preenchidas, enquanto `COUNT(*)` conta linhas. No `users.csv`, `COUNT(*)` dá 5 e `COUNT(credit)` dá 4. O mesmo vale para o NULL que vem de um `LEFT JOIN` (`count_ignora_null_do_left_join`).
+- **O tipo do resultado é calculado pelo type checker** (`aggregate_type`) sem olhar os dados, e o interpretador produz o mesmo tipo. Isso importa para CTEs: uma CTE `AS (FROM users SELECT AVG(age) AS media)` tem uma coluna `media` do tipo `Float`, e a consulta seguinte pode compará-la com `>`.
+- **Apelidos dão nome à coluna do resultado.** Sem apelido, a coluna se chama `COUNT(*)` ou `AVG(age)`, e esse nome não é um identificador válido: não há como escrevê-lo numa consulta seguinte. Para usar uma agregação de uma CTE, dê um apelido (`COUNT(*) AS total`) ou use a lista de colunas da CTE (`WITH t (total) AS (FROM users SELECT COUNT(*))`).
+- **O apelido só existe na saída.** O `WHERE` é verificado sobre as colunas de entrada, então `FROM users SELECT name AS nome WHERE nome = 'ana'` é recusado: a coluna se chama `name` até o `SELECT`.
 
 ---
 
 ## 8. Testes
 
-207 testes, distribuídos em sete arquivos. Cada arquivo vira um executável independente.
+312 testes, distribuídos em sete arquivos. Cada arquivo vira um executável independente.
 
 | Arquivo | Testes | Fase | O que valida |
 |---|---|---|---|
-| `parser_success_test.rs` | 46 | sintática | consultas válidas (incluindo `WITH` e `tabela.coluna`) são aceitas sem nenhum erro |
-| `parser_error_test.rs` | 48 | sintática | consultas inválidas são rejeitadas |
-| `ast_test.rs` | 10 | construção da AST | estrutura da AST, CTEs, nomes qualificados; AST não é gerada com erro de sintaxe |
+| `parser_success_test.rs` | 66 | sintática | consultas válidas (incluindo `WITH`, `tabela.coluna`, agregações e `AS`) são aceitas sem nenhum erro |
+| `parser_error_test.rs` | 64 | sintática | consultas inválidas são rejeitadas (incluindo agregação aninhada, sem parênteses, no `WHERE`, com `DISTINCT`) |
+| `ast_test.rs` | 19 | construção da AST | estrutura da AST, CTEs, nomes qualificados, agregações e apelidos; `SUM(*)` recusado; AST não é gerada com erro de sintaxe |
 | `csv_loader_test.rs` | 1 | carga de dados | o CSV é lido e os tipos das colunas são inferidos |
-| `type_checker_test.rs` | 52 | semântica | tabelas, colunas e tipos; visibilidade e escopo das CTEs; nomes ambíguos |
-| `interpreter_test.rs` | 45 | execução | LOAD, DESCRIBE, WHERE, NULL, JOIN, CTEs, trace |
+| `type_checker_test.rs` | 78 | semântica | tabelas, colunas e tipos; visibilidade e escopo das CTEs; nomes ambíguos; tipos e restrições das agregações |
+| `interpreter_test.rs` | 62 | execução | LOAD, DESCRIBE, WHERE, NULL, JOIN, CTEs, trace, agregações e apelidos |
 | `pipeline_test.rs` | 22 | ponta a ponta | texto SQL até a saída, com cada erro detectado na fase correta |
 
 Nos testes de parser, a maioria dos casos aparece em par: uma versão com palavras-chave em maiúsculas e outra com o sufixo `_minus`, em minúsculas.
@@ -473,6 +529,11 @@ O `parser_success_test.rs` usava apenas `is_ok()`, e portanto nenhum de seus tes
 | `mesma_coluna_dos_dois_lados_e_ambigua` | resolução de nomes e o bug do produto cartesiano |
 | `where_sobre_coluna_nula_do_left_join_nao_quebra` | NULL do LEFT JOIN segue a mesma convenção do CSV |
 | `trace_mostra_criacao_e_descarte_das_ctes` | ciclo de vida das tabelas temporárias |
+| `test_sum_de_star_passa_no_parser` | restrição verificada depois do parser, no `ast_builder` |
+| `misturar_coluna_e_agregacao_e_erro` | regra de significado (sem `GROUP BY`) verificada no type checker |
+| `count_coluna_ignora_null_mas_count_star_nao` | NULL nas agregações: `COUNT(col)` × `COUNT(*)` |
+| `agregacao_sem_valores_da_null_e_count_da_zero` | agregação sobre conjunto vazio |
+| `cte_com_agregacao_sem_alias_nao_tem_o_nome_que_o_usuario_imagina` | por que uma agregação dentro de CTE precisa de apelido |
 
 ---
 
@@ -534,6 +595,24 @@ MiniSQL> FROM usuarios JOIN pedidos ON id = usuario_id SELECT nome;
 Erro semântico: Coluna 'id' é ambígua: existe em usuarios e pedidos; escreva usuarios.id ou pedidos.id
 ```
 
+### Agregações e apelidos
+
+```
+MiniSQL> LOAD 'test_data/users.csv';
+Tabela 'users' carregada.
+MiniSQL> FROM users SELECT COUNT(*) AS total, COUNT(credit) AS com_credito, AVG(age) AS media_idade, MAX(age) WHERE active = TRUE;
+total | com_credito | media_idade | MAX(age)
+------+-------------+-------------+---------
+4     | 3           | 31.25       | 42
+(1 linha)
+MiniSQL> FROM users SELECT name, COUNT(*);
+Erro semântico: Não é possível misturar colunas comuns e funções de agregação sem GROUP BY
+MiniSQL> FROM users SELECT SUM(name);
+Erro semântico: SUM(name) exige coluna numérica, mas 'name' é String
+```
+
+Das quatro linhas com `active = TRUE`, a de `diego` tem `credit` vazio: por isso `COUNT(*)` dá 4 e `COUNT(credit)` dá 3.
+
 ### CTEs com `.trace`
 
 ```
@@ -591,7 +670,10 @@ No Git Bash, use barra normal no caminho — a contrabarra é interpretada como 
 
 ## 10. Limitações conhecidas
 
-- **`OUTER` virou palavra reservada.** Junto com `RIGHT` e `FULL`, não pode mais ser usado como nome de tabela ou coluna.
+- **Novas palavras reservadas.** `OUTER`, `RIGHT`, `FULL`, `AS`, `MIN`, `MAX`, `AVG`, `SUM` e `COUNT` não podem ser usados como nome de tabela, coluna ou apelido (`SELECT name AS count` é erro de sintaxe). Uma coluna `min` ou `max` num CSV fica inacessível.
+- **Agregações sem `GROUP BY`.** Toda consulta com agregação produz uma única linha, e por isso não pode listar colunas comuns no `SELECT`.
+- **Apelido não é visível no `WHERE`.** O filtro usa os nomes das colunas de entrada (seção 7.5).
+- **Resultado numérico das agregações calculado em `f64`.** `SUM` de uma coluna `Int` é somado como ponto flutuante; inteiros acima de 2⁵³ perdem precisão, e uma média pode sair com muitas casas (`203.54999999999998`).
 - **Sem apelidos de tabela.** `FROM users JOIN users ...` é detectado e recusado (`a tabela 'users' aparece mais de uma vez`), mas não é suportado.
 - **`ON` com uma única comparação.** A regra é `ON expr`, e não `ON condition`; não é possível escrever `AND` no `ON`.
 - **Sem `IS NULL`.** Não há como selecionar as linhas sem correspondência de um `LEFT`, `RIGHT` ou `FULL JOIN`.
@@ -602,8 +684,9 @@ No Git Bash, use barra normal no caminho — a contrabarra é interpretada como 
 
 ## 11. Próximos passos
 
+- `GROUP BY` (e `HAVING`) — com as agregações prontas, é o que falta para misturar colunas e agregações
 - `ORDER BY`
-- `GROUP BY`
+- `COUNT(DISTINCT col)`
 - operadores algébricos
 - apelidos de tabela (`FROM users AS u`)
 
